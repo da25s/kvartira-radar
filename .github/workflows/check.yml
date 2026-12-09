@@ -2,8 +2,8 @@ name: ss.lv check
 
 on:
   schedule:
-    - cron: "*/10 * * * *"   # каждые ~10 минут (GitHub иногда опаздывает на пару минут)
-  workflow_dispatch:          # кнопка "Run workflow" для ручного запуска
+    - cron: "*/5 * * * *"    # запуск каждые 5 минут, каждый работает ~4.5 мин
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -15,16 +15,21 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
-      - name: Проверить ss.lv
-        run: python3 bot.py --once
+      - name: Квартирный Радар (проверки + ответы на команды)
+        run: python3 bot.py --loop 270
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-      - name: Запомнить просмотренные объявления
+      - name: Сохранить состояние
+        if: always()
         run: |
           git config user.name "sslv-bot"
           git config user.email "sslv-bot@users.noreply.github.com"
-          git add seen.json
-          git diff --cached --quiet || (git commit -m "update seen" && git push)
+          git add state.bin
+          git diff --cached --quiet && exit 0
+          git commit -m "update state"
+          git pull --rebase -X theirs -q || true
+          git push

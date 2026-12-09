@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""SS.LV -> Telegram: присылает новые объявления о сдаче квартир по твоему фильтру.
+"""Квартирный Радар: SS.LV -> Telegram. Новые объявления «Сдают» по фильтру
+каждого пользователя. Настройки меняются командами прямо в Телеграме.
 
 Запуск:
-  python bot.py              — работает постоянно, проверяет каждые N минут (на своём ПК)
-  python bot.py --once       — одна проверка и выход (для GitHub Actions)
-  python bot.py --chat-id    — показать твой chat_id (сначала напиши боту что-нибудь)
-  python bot.py --test       — прислать в Телеграм 3 последних подходящих объявления
+  python bot.py              — работает постоянно (на своём ПК)
+  python bot.py --loop 270   — работает 270 секунд и выходит (GitHub Actions)
+  python bot.py --once       — одна проверка и выход
 
-Токен и chat_id берутся из переменных окружения TG_TOKEN / TG_CHAT_ID
-или из config.json (поля "token" / "chat_id").
-Нужен только Python 3.8+, без дополнительных библиотек.
+TG_TOKEN — токен бота, TG_CHAT_ID — chat_id владельца (переменные окружения
+или поля "token"/"chat_id" в config.json). Только стандартная библиотека Python.
 """
+import base64
+import hashlib
+import hmac
 import html
 import json
 import os
@@ -23,12 +25,30 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "config.json")
-SEEN_PATH = os.path.join(HERE, "seen.json")
+STATE_PATH = os.path.join(HERE, "state.bin")
+OLD_SEEN_PATH = os.path.join(HERE, "seen.json")
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+CHECK_EVERY = 120  # секунд между проверками ss.lv
+
+HELP = """🏠 <b>Квартирный Радар</b> — присылаю новые объявления «Сдают» с ss.lv.
+
+<b>Настройки</b>
+/settings — показать мой фильтр
+/price 200 400 — цена в месяц, от и до
+/rooms 2 — комнат от 2 (или <code>/rooms 2 3</code> — от 2 до 3)
+/area 40 — площадь от 40 м² (<code>/area 0</code> — не важно)
+/districts Иманта, Ильгюциемс, Дзирциемс — районы Риги
+/pause и /resume — выключить / включить уведомления
+
+<b>Проверка</b>
+/test — прислать 3 последних подходящих объявления
+/check — проверить ss.lv прямо сейчас
+
+/invite — ссылка, чтобы дать бота другу (у него будут свои настройки)"""
 
 
-# ---------- утилиты ----------
+# ---------------- утилиты ----------------
 
 def http_get(url):
     req = urllib.request.Request(url, headers={
@@ -44,7 +64,6 @@ def clean(s):
 
 
 def num(s):
-    """'1,200 €/мес.' -> 1200.0 ; '50' -> 50.0 ; 'Другое' -> None"""
     m = re.search(r"\d[\d\s,.]*", s or "")
     if not m:
         return None
@@ -55,7 +74,57 @@ def num(s):
         return None
 
 
-# ---------- парсинг ss.lv ----------
+def norm(s):
+    s = unicodedata.normalize("NFKD", s.lower())
+    return re.sub(r"[^a-zа-яё]", "", "".join(c for c in s if not unicodedata.combining(c)))
+
+
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return default
+
+
+# ---------------- зашифрованное состояние ----------------
+# Репозиторий публичный, поэтому список пользователей и их фильтры
+# храним зашифрованными (ключ выводится из токена бота).
+
+def _stream(key, nonce, n):
+    out = b""
+    i = 0
+    while len(out) < n:
+        out += hashlib.sha256(key + nonce + i.to_bytes(8, "big")).digest()
+        i += 1
+    return out[:n]
+
+
+def save_state(state, token):
+    key = hashlib.sha256(("state:" + token).encode()).digest()
+    raw = json.dumps(state, ensure_ascii=False).encode()
+    nonce = os.urandom(16)
+    ct = bytes(a ^ b for a, b in zip(raw, _stream(key, nonce, len(raw))))
+    mac = hmac.new(key, nonce + ct, hashlib.sha256).digest()
+    with open(STATE_PATH, "wb") as fh:
+        fh.write(base64.b64encode(nonce + mac + ct))
+
+
+def load_state(token):
+    try:
+        with open(STATE_PATH, "rb") as fh:
+            blob = base64.b64decode(fh.read())
+    except FileNotFoundError:
+        return None
+    key = hashlib.sha256(("state:" + token).encode()).digest()
+    nonce, mac, ct = blob[:16], blob[16:48], blob[48:]
+    if not hmac.compare_digest(mac, hmac.new(key, nonce + ct, hashlib.sha256).digest()):
+        print("state.bin не расшифровывается (сменился токен?) — начинаю заново")
+        return None
+    return json.loads(bytes(a ^ b for a, b in zip(ct, _stream(key, nonce, len(ct)))))
+
+
+# ---------------- ss.lv ----------------
 
 ROW_RE = re.compile(r'<tr[^>]*\bid="tr_(\d+)"[^>]*>(.*?)</tr>', re.S | re.I)
 CELL_RE = re.compile(r'<td[^>]*class="[^"]*msga2-o[^"]*"[^>]*>(.*?)</td>', re.S | re.I)
@@ -69,9 +138,7 @@ def parse_list(page):
         if not link or len(cells) < 3:
             continue
         title = re.search(r'class="am"[^>]*>(.*?)</a>', row, re.S)
-        img = re.search(r'<img[^>]+src="([^"]+)"', row)
         price_txt = cells[-1]
-        # колонка "комнаты" — первая, где просто число или "Другое/Citi"
         ri = next((i for i, c in enumerate(cells[:-1])
                    if re.fullmatch(r"\d{1,2}|Citi|Другое|Cits", c)), None)
         if ri is None:
@@ -80,7 +147,6 @@ def parse_list(page):
             "id": ad_id,
             "url": "https://www.ss.lv" + link.group(1),
             "title": clean(title.group(1)) if title else "",
-            "img": img.group(1) if img else "",
             "address": ", ".join(cells[:ri]),
             "rooms": num(cells[ri]),
             "m2": num(cells[ri + 1]) if ri + 1 < len(cells) - 1 else None,
@@ -91,19 +157,63 @@ def parse_list(page):
     return ads
 
 
+_index_cache = {}
+
+
+def district_index(city):
+    """slug -> 'Русское название / Latviešu nosaukums'"""
+    if city in _index_cache:
+        return _index_cache[city]
+    found = {}
+    for lang in ("ru", "lv"):
+        try:
+            page = http_get(f"https://www.ss.lv/{lang}/real-estate/flats/{city}/")
+        except Exception as ex:
+            print("Не смог открыть список районов:", ex)
+            continue
+        for slug, name in re.findall(
+                rf'href="/{lang}/real-estate/flats/{city}/([a-z0-9-]+)/"[^>]*>(.*?)</a>', page, re.S):
+            if slug in ("search", "rss", "other"):
+                continue
+            n = clean(name)
+            found[slug] = found[slug] + " / " + n if slug in found and n not in found[slug] else found.get(slug, n)
+    if found:
+        _index_cache[city] = found
+    return found
+
+
+def resolve(city, words):
+    idx = district_index(city)
+    slugs, bad = [], []
+    for w in words:
+        w = w.strip()
+        q = norm(w)
+        if not q:
+            continue
+        hit = None
+        if w in idx:
+            hit = w
+        else:
+            hit = next((s for s, n in idx.items() if q == norm(s)), None) or \
+                  next((s for s, n in idx.items() if q in norm(n) or q in norm(s)), None)
+        (slugs if hit else bad).append(hit or w)
+    return list(dict.fromkeys(slugs)), bad
+
+
+def dname(state, slug):
+    n = state["dnames"].get(slug, slug)
+    return n.split(" / ")[0]
+
+
 def in_range(v, lo, hi):
     if v is None:
         return lo is None and hi is None
-    if lo is not None and v < lo:
-        return False
-    if hi is not None and v > hi:
-        return False
-    return True
+    return not ((lo is not None and v < lo) or (hi is not None and v > hi))
 
 
 def matches(ad, f):
     if f.get("only_monthly", True) and not re.search(r"мес|mēn", ad["price_txt"], re.I):
-        return False  # отсекаем посуточную аренду и т.п.
+        return False
     if not in_range(ad["price"], f.get("price_min"), f.get("price_max")):
         return False
     if not in_range(ad["rooms"], f.get("rooms_min"), f.get("rooms_max")):
@@ -111,18 +221,29 @@ def matches(ad, f):
     if not in_range(ad["m2"], f.get("m2_min"), f.get("m2_max")):
         return False
     text = (ad["title"] + " " + ad["address"]).lower()
-    if any(w.lower() in text for w in f.get("exclude_words", [])):
-        return False
-    return True
+    return not any(w.lower() in text for w in f.get("exclude_words", []))
 
 
-# ---------- Telegram ----------
+# ---------------- Telegram ----------------
 
-def tg(token, method, **params):
-    data = urllib.parse.urlencode(params).encode()
-    req = urllib.request.Request(f"https://api.telegram.org/bot{token}/{method}", data=data)
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return json.load(r)
+class TG:
+    def __init__(self, token):
+        self.token = token
+
+    def call(self, method, timeout=30, **params):
+        data = urllib.parse.urlencode(
+            {k: (json.dumps(v) if isinstance(v, (dict, list)) else v) for k, v in params.items()}).encode()
+        req = urllib.request.Request(f"https://api.telegram.org/bot{self.token}/{method}", data=data)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.load(r)
+
+    def send(self, chat_id, text, **extra):
+        try:
+            self.call("sendMessage", chat_id=chat_id, text=text, parse_mode="HTML",
+                      disable_web_page_preview=extra.pop("no_preview", False), **extra)
+        except Exception as ex:
+            print("Ошибка отправки:", ex)
+        time.sleep(0.5)
 
 
 def fmt(ad, district):
@@ -134,150 +255,281 @@ def fmt(ad, district):
         parts.append(f"{ad['m2']:g} м²")
     if ad["floor"]:
         parts.append(f"эт. {e(ad['floor'])}")
-    lines = ["🏠 " + " · ".join(parts),
-             f"📍 {e(ad['address'])} ({e(district)})"]
+    lines = ["🏠 " + " · ".join(parts), f"📍 {e(ad['address'])} ({e(district)})"]
     if ad["title"]:
         lines.append(e(ad["title"][:200]))
     lines.append(ad["url"])
     return "\n".join(lines)
 
 
-def send(token, chat_id, text):
-    try:
-        tg(token, "sendMessage", chat_id=chat_id, text=text, parse_mode="HTML")
-    except Exception as ex:  # не роняем бота из-за одного сообщения
-        print("Ошибка отправки в Telegram:", ex)
-    time.sleep(1.1)  # лимиты Telegram
+# ---------------- бот ----------------
 
+class Bot:
+    def __init__(self, cfg, token, owner):
+        self.cfg, self.token, self.owner = cfg, token, str(owner)
+        self.tg = TG(token)
+        self.city = cfg.get("city", "riga")
+        self.invite_code = hashlib.sha256(("invite:" + token).encode()).hexdigest()[:12]
+        self.state = load_state(token) or self.new_state()
+        self.state.setdefault("dnames", {})
+        self.state.setdefault("known", [])
+        if self.owner not in self.state["users"]:
+            self.add_user(self.owner, "владелец", announce=False)
+        self.username = None
 
-# ---------- основная логика ----------
+    def new_state(self):
+        seen = load_json(OLD_SEEN_PATH, [])  # перенос со старой версии
+        return {"users": {}, "seen": seen, "known": [], "offset": 0, "dnames": {}}
 
-def load_json(path, default):
-    try:
-        with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
-    except FileNotFoundError:
-        return default
+    def add_user(self, chat_id, name, announce=True):
+        f = dict(self.cfg.get("filter", {}))
+        self.state["users"][chat_id] = {
+            "name": name, "paused": False, "filter": f,
+            "districts": list(self.cfg.get("districts", ["imanta"]))}
+        if announce:
+            self.tg.send(chat_id, "👋 Готово! Ты подписан на Квартирный Радар.\n\n" + self.settings_text(chat_id)
+                         + "\n\nВсе команды: /help")
 
+    # ----- проверка ss.lv -----
+    def check(self, test_chat=None):
+        users = self.state["users"]
+        wanted = sorted({d for u in users.values() for d in u["districts"]})
+        seen = set(self.state["seen"])
+        known = set(self.state["known"])
+        if any(d not in self.state["dnames"] for d in wanted):
+            idx = district_index(self.city)
+            for d in wanted:
+                if d in idx:
+                    self.state["dnames"][d] = idx[d]
+        found = []
+        for d in wanted:
+            try:
+                ads = parse_list(http_get(f"https://www.ss.lv/ru/real-estate/flats/{self.city}/{d}/hand_over/"))
+            except Exception as ex:
+                print(f"Не смог открыть район {d}: {ex}")
+                continue
+            print(f"{d}: {len(ads)} объявлений на странице")
+            found += [(d, a) for a in ads]
+            if d not in known:  # новый район: текущие объявления считаем старыми
+                seen |= {a["id"] for a in ads}
+                known.add(d)
 
-def save_seen(seen):
-    with open(SEEN_PATH, "w", encoding="utf-8") as fh:
-        json.dump(seen[-5000:], fh)
+        if test_chat:
+            u = users[test_chat]
+            hits = [(d, a) for d, a in found if d in u["districts"] and matches(a, u["filter"])][:3]
+            self.tg.send(test_chat, f"🔎 Из {len(found)} последних объявлений в твоих районах подходит "
+                                    f"{len(hits)}." + (" Вот самые свежие:" if hits else ""))
+            for d, a in hits:
+                self.tg.send(test_chat, fmt(a, dname(self.state, d)))
+            return
 
+        new = [(d, a) for d, a in found if a["id"] not in seen]
+        sent = 0
+        for d, a in reversed(new):
+            for cid, u in users.items():
+                if not u["paused"] and d in u["districts"] and matches(a, u["filter"]):
+                    self.tg.send(cid, fmt(a, dname(self.state, d)))
+                    sent += 1
+        old = set(self.state["seen"])
+        seen |= {a["id"] for _, a in new}
+        self.state["seen"] = (self.state["seen"] + sorted(seen - old))[-6000:]
+        self.state["known"] = sorted(known)
+        print(f"Новых объявлений: {len(new)}, отправлено сообщений: {sent}")
+        return len(new), sent
 
-def norm(s):
-    s = unicodedata.normalize("NFKD", s.lower())
-    return re.sub(r"[^a-zа-я]", "", "".join(c for c in s if not unicodedata.combining(c)))
+    # ----- команды -----
+    def settings_text(self, cid):
+        u = self.state["users"][cid]
+        f = u["filter"]
 
+        def rng(lo, hi, unit=""):
+            if lo is None and hi is None:
+                return "не важно"
+            if hi is None:
+                return f"от {lo:g}{unit}"
+            if lo is None:
+                return f"до {hi:g}{unit}"
+            return f"{lo:g}–{hi:g}{unit}" if lo != hi else f"{lo:g}{unit}"
+        ds = ", ".join(dname(self.state, d) for d in u["districts"]) or "—"
+        return ("⚙️ <b>Твой фильтр</b>\n"
+                f"📍 Районы: {html.escape(ds)}\n"
+                f"💶 Цена: {rng(f.get('price_min'), f.get('price_max'), ' €')}/мес.\n"
+                f"🚪 Комнат: {rng(f.get('rooms_min'), f.get('rooms_max'))}\n"
+                f"📐 Площадь: {rng(f.get('m2_min'), f.get('m2_max'), ' м²')}\n"
+                f"🔔 Уведомления: {'⏸ на паузе' if u['paused'] else '✅ включены'}")
 
-def resolve_districts(cfg):
-    """Находит адреса районов на ss.lv по названию: 'Ilguciems' -> нужный slug.
-    Работает даже если на сайте название с вариантом в скобках."""
-    city = cfg.get("city", "riga")
-    wanted = cfg.get("districts", ["all"])
-    try:
-        page = http_get(f"https://www.ss.lv/ru/real-estate/flats/{city}/")
-    except Exception as ex:
-        print("Не смог открыть список районов:", ex)
-        return [(d, d) for d in wanted]
-    found = {}
-    for slug, name in re.findall(
-            rf'href="/ru/real-estate/flats/{city}/([a-z0-9-]+)/"[^>]*>(.*?)</a>', page, re.S):
-        found.setdefault(slug, clean(name))
-    out = []
-    for d in wanted:
-        q = norm(d)
-        if d in found or d == "all":
-            out.append((d, found.get(d, d)))
-            continue
-        hit = next((s for s, n in found.items()
-                    if q and (q in norm(s) or q in norm(n) or norm(s) in q)), None)
-        if hit:
-            out.append((hit, found[hit]))
+    def handle(self, msg):
+        cid = str(msg["chat"]["id"])
+        text = (msg.get("text") or "").strip()
+        if not text:
+            return
+        cmd, _, arg = text.partition(" ")
+        cmd = cmd.split("@")[0].lower()
+        arg = arg.strip()
+        users = self.state["users"]
+
+        if cmd == "/start":
+            if cid in users:
+                self.tg.send(cid, HELP)
+            elif arg == self.invite_code:
+                name = msg["chat"].get("first_name") or msg["chat"].get("username") or cid
+                self.add_user(cid, name)
+                self.tg.send(self.owner, f"👤 К боту подключился новый пользователь: {html.escape(name)}")
+            else:
+                self.tg.send(cid, "🔒 Это личный бот. Попроси у владельца ссылку-приглашение.")
+            return
+        if cid not in users:
+            self.tg.send(cid, "🔒 Это личный бот. Попроси у владельца ссылку-приглашение.")
+            return
+
+        u, f = users[cid], users[cid]["filter"]
+        nums = [float(x) for x in re.findall(r"\d+(?:[.,]\d+)?", arg.replace(",", "."))]
+
+        if cmd in ("/help", "/menu"):
+            self.tg.send(cid, HELP)
+        elif cmd == "/settings":
+            self.tg.send(cid, self.settings_text(cid))
+        elif cmd == "/price":
+            if not nums:
+                return self.tg.send(cid, "Напиши так: <code>/price 200 400</code>")
+            f["price_min"], f["price_max"] = (nums[0], nums[1]) if len(nums) > 1 else (None, nums[0])
+            if f["price_min"] is not None and f["price_min"] > f["price_max"]:
+                f["price_min"], f["price_max"] = f["price_max"], f["price_min"]
+            self.tg.send(cid, "✅ Сохранил.\n\n" + self.settings_text(cid))
+        elif cmd == "/rooms":
+            if not nums:
+                return self.tg.send(cid, "Напиши так: <code>/rooms 2</code> (от 2) или <code>/rooms 2 3</code>")
+            f["rooms_min"] = nums[0] or None
+            f["rooms_max"] = nums[1] if len(nums) > 1 else None
+            self.tg.send(cid, "✅ Сохранил.\n\n" + self.settings_text(cid))
+        elif cmd == "/area":
+            if not nums:
+                return self.tg.send(cid, "Напиши так: <code>/area 40</code> или <code>/area 0</code> — не важно")
+            f["m2_min"] = nums[0] or None
+            f["m2_max"] = nums[1] if len(nums) > 1 else None
+            self.tg.send(cid, "✅ Сохранил.\n\n" + self.settings_text(cid))
+        elif cmd == "/districts":
+            idx = district_index(self.city)
+            if not arg:
+                allnames = ", ".join(sorted(n.split(" / ")[0] for n in idx.values()))
+                return self.tg.send(cid, "Напиши районы через запятую, например:\n"
+                                         "<code>/districts Иманта, Ильгюциемс, Дзирциемс</code>\n\n"
+                                         f"Все районы Риги на ss.lv: {html.escape(allnames)}")
+            slugs, bad = resolve(self.city, re.split(r"[,;\n]+", arg))
+            if not slugs:
+                return self.tg.send(cid, "Не нашёл таких районов на ss.lv: " + html.escape(", ".join(bad))
+                                    + "\nОтправь /districts без слов, чтобы увидеть список.")
+            for s in slugs:
+                self.state["dnames"][s] = idx.get(s, s)
+            u["districts"] = slugs
+            extra = ("\n⚠️ Не нашёл: " + html.escape(", ".join(bad))) if bad else ""
+            self.tg.send(cid, "✅ Сохранил." + extra + "\n\n" + self.settings_text(cid))
+        elif cmd == "/pause":
+            u["paused"] = True
+            self.tg.send(cid, "⏸ Уведомления на паузе. Включить: /resume")
+        elif cmd == "/resume":
+            u["paused"] = False
+            self.tg.send(cid, "✅ Уведомления снова включены.")
+        elif cmd == "/test":
+            self.tg.send(cid, "🔎 Смотрю ss.lv…")
+            self.check(test_chat=cid)
+        elif cmd == "/check":
+            self.tg.send(cid, "🔄 Проверяю ss.lv…")
+            r = self.check()
+            new, sent = r if r else (0, 0)
+            self.tg.send(cid, f"Готово. Новых объявлений с прошлой проверки: {new}. "
+                              + ("Подходящие я уже прислал выше." if sent else "Подходящих под фильтр нет."))
+        elif cmd == "/invite":
+            uname = self.username or "твой_бот"
+            self.tg.send(cid, "Отправь эту ссылку другу. Он нажмёт «Start», и у него будут свои настройки:\n"
+                              f"https://t.me/{uname}?start={self.invite_code}", no_preview=True)
+        elif cmd == "/users" and cid == self.owner:
+            lines = [f"• {html.escape(v['name'])} — <code>{k}</code>" + (" ⏸" if v["paused"] else "")
+                     for k, v in users.items()]
+            self.tg.send(cid, "👥 Пользователи:\n" + "\n".join(lines) + "\n\nУдалить: <code>/kick id</code>")
+        elif cmd == "/kick" and cid == self.owner:
+            if arg in users and arg != self.owner:
+                users.pop(arg)
+                self.tg.send(cid, "Удалил.")
+            else:
+                self.tg.send(cid, "Нет такого id (или это ты сам).")
         else:
-            print(f"Район '{d}' не найден на ss.lv. Есть: " + "; ".join(f"{k}={v}" for k, v in found.items()))
-    return out
+            self.tg.send(cid, "Не понял 🤔 Список команд: /help")
 
-
-def fetch_all(cfg):
-    city = cfg.get("city", "riga")
-    out = []
-    for d, _name in resolve_districts(cfg):
-        url = f"https://www.ss.lv/ru/real-estate/flats/{city}/{d}/hand_over/"
+    def setup_menu(self):
         try:
-            page = http_get(url)
+            self.username = self.tg.call("getMe")["result"]["username"]
+            cmds = [("settings", "Мой фильтр"), ("price", "Цена: /price 200 400"),
+                    ("rooms", "Комнаты: /rooms 2"), ("area", "Площадь: /area 40"),
+                    ("districts", "Районы"), ("test", "Показать подходящие сейчас"),
+                    ("check", "Проверить ss.lv сейчас"), ("pause", "Пауза"), ("resume", "Включить"),
+                    ("invite", "Пригласить друга"), ("help", "Помощь")]
+            self.tg.call("setMyCommands", commands=[{"command": c, "description": d} for c, d in cmds])
         except Exception as ex:
-            print(f"Не смог открыть {url}: {ex}")
-            continue
-        ads = parse_list(page)
-        print(f"{d}: найдено {len(ads)} объявлений на странице")
-        out += [(d, a) for a in ads]
-    return out
+            print("setup_menu:", ex)
 
+    def get_updates(self, wait):
+        params = urllib.parse.urlencode({"offset": self.state["offset"], "timeout": wait,
+                                         "allowed_updates": json.dumps(["message"])})
+        url = f"https://api.telegram.org/bot{self.token}/getUpdates?{params}"
+        try:
+            with urllib.request.urlopen(url, timeout=wait + 15) as r:
+                return json.load(r).get("result", [])
+        except Exception as ex:
+            print("getUpdates:", ex)
+            time.sleep(3)
+            return []
 
-def check(cfg, token, chat_id, test=False):
-    first_run = not os.path.exists(SEEN_PATH)
-    seen = load_json(SEEN_PATH, [])
-    seen_set = set(seen)
-    f = cfg.get("filter", {})
-    found = fetch_all(cfg)
+    def process_updates(self, wait):
+        for upd in self.get_updates(wait):
+            self.state["offset"] = upd["update_id"] + 1
+            if "message" in upd:
+                try:
+                    self.handle(upd["message"])
+                except Exception as ex:
+                    print("Ошибка команды:", ex)
 
-    if test:
-        hits = [(d, a) for d, a in found if matches(a, f)][:3]
-        send(token, chat_id, f"🔎 Тест: подходит {len(hits)} из {len(found)} на первых страницах")
-        for d, a in hits:
-            send(token, chat_id, fmt(a, d))
-        return
-
-    new = [(d, a) for d, a in found if a["id"] not in seen_set]
-    if first_run and not cfg.get("send_existing_on_start", False):
-        names = [n for _, n in resolve_districts(cfg)]
-        send(token, chat_id, "✅ Бот запущен. Слежу за районами: "
-             + (", ".join(names) or "— ни один не найден, проверь config.json!")
-             + ". Пришлю, как появится новое.")
-        new_hits = []
-    else:
-        new_hits = [(d, a) for d, a in new if matches(a, f)]
-
-    for d, a in reversed(new_hits):  # старые первыми
-        send(token, chat_id, fmt(a, d))
-    for _, a in new:
-        if a["id"] not in seen_set:
-            seen.append(a["id"])
-            seen_set.add(a["id"])
-    save_seen(seen)
-    print(f"Новых: {len(new)}, подходят под фильтр и отправлены: {len(new_hits)}")
+    def run(self, seconds=None):
+        self.setup_menu()
+        if seconds == 0:  # --once
+            try:
+                self.process_updates(0)
+                self.check()
+            finally:
+                save_state(self.state, self.token)
+            return
+        end = time.time() + seconds if seconds else None
+        next_check = 0
+        try:
+            while end is None or time.time() < end - 5:
+                if time.time() >= next_check:
+                    try:
+                        self.check()
+                    except Exception as ex:
+                        print("Ошибка проверки:", ex)
+                    next_check = time.time() + CHECK_EVERY
+                    save_state(self.state, self.token)
+                left = (end - time.time() - 5) if end else 50
+                wait = int(max(0, min(50, next_check - time.time(), left)))
+                self.process_updates(wait)
+        finally:
+            save_state(self.state, self.token)
 
 
 def main():
     cfg = load_json(CONFIG_PATH, {})
     token = os.environ.get("TG_TOKEN") or cfg.get("token", "")
-    chat_id = os.environ.get("TG_CHAT_ID") or str(cfg.get("chat_id", ""))
-    if not token:
-        sys.exit("Нет токена бота: задай TG_TOKEN или поле token в config.json")
-
-    if "--chat-id" in sys.argv:
-        upd = tg(token, "getUpdates").get("result", [])
-        chats = {u["message"]["chat"]["id"]: u["message"]["chat"].get("first_name", "")
-                 for u in upd if "message" in u}
-        print(chats or "Пусто. Напиши своему боту любое сообщение и запусти снова.")
-        return
-    if not chat_id:
-        sys.exit("Нет chat_id: запусти  python bot.py --chat-id  и впиши его в config.json")
-
-    if "--test" in sys.argv:
-        check(cfg, token, chat_id, test=True)
-    elif "--once" in sys.argv:
-        check(cfg, token, chat_id)
+    owner = os.environ.get("TG_CHAT_ID") or str(cfg.get("chat_id", ""))
+    if not token or not owner:
+        sys.exit("Нужны TG_TOKEN и TG_CHAT_ID (переменные окружения или config.json)")
+    bot = Bot(cfg, token, owner)
+    if "--once" in sys.argv:
+        bot.run(0)
+    elif "--loop" in sys.argv:
+        bot.run(int(sys.argv[sys.argv.index("--loop") + 1]))
     else:
-        every = max(2, int(cfg.get("interval_minutes", 5)))
-        print(f"Работаю. Проверка каждые {every} мин. Остановить: Ctrl+C")
-        while True:
-            try:
-                check(cfg, token, chat_id)
-            except Exception as ex:
-                print("Ошибка проверки:", ex)
-            time.sleep(every * 60)
+        print("Работаю. Остановить: Ctrl+C")
+        bot.run()
 
 
 if __name__ == "__main__":
