@@ -467,9 +467,13 @@ class Bot:
             edit("📐 <b>Площадь от скольки м²?</b>", {
                 "inline_keyboard": [[btn("30+", "a:30"), btn("40+", "a:40"), btn("50+", "a:50"), btn("60+", "a:60")],
                                     [btn("Не важно", "a:0")], back]})
-        elif data == "m:dist" or data.startswith("d:"):
-            if data.startswith("d:"):
-                slug = data[2:]
+        elif data == "m:dist" or data.startswith("d:") or data.startswith("dp:"):
+            page = 0
+            if data.startswith("dp:"):
+                page = int(data[3:])
+            elif data.startswith("d:"):
+                slug, _, pg = data[2:].partition(":")
+                page = int(pg or 0)
                 if slug in u["districts"]:
                     if len(u["districts"]) > 1:
                         u["districts"].remove(slug)
@@ -478,19 +482,35 @@ class Bot:
             idx = district_index(self.city)
             for sl, n in idx.items():
                 self.state["dnames"].setdefault(sl, n)
-            slugs = [x for x in POPULAR if x in idx or x in u["districts"]]
-            slugs += [x for x in u["districts"] if x not in slugs]
+            # все районы Риги: сначала выбранные, потом популярные, потом остальные по алфавиту
+            rest = sorted((x for x in idx if x not in POPULAR), key=lambda x: dname(self.state, x))
+            order = list(dict.fromkeys(u["districts"] + [x for x in POPULAR if x in idx] + rest))
+            per = 16
+            pages = max(1, (len(order) + per - 1) // per)
+            page = min(page, pages - 1)
+            chunk = order[page * per:(page + 1) * per]
             rows, row = [], []
-            for sl in slugs:
-                row.append(btn(("✅ " if sl in u["districts"] else "▫️ ") + dname(self.state, sl), "d:" + sl))
+            for sl in chunk:
+                row.append(btn(("✅ " if sl in u["districts"] else "▫️ ") + dname(self.state, sl),
+                               f"d:{sl}:{page}"))
                 if len(row) == 2:
                     rows.append(row)
                     row = []
             if row:
                 rows.append(row)
+            nav = []
+            if page > 0:
+                nav.append(btn("◀️ Назад", f"dp:{page - 1}"))
+            if pages > 1:
+                nav.append(btn(f"{page + 1}/{pages}", f"dp:{page}"))
+            if page < pages - 1:
+                nav.append(btn("Ещё ▶️", f"dp:{page + 1}"))
+            if nav:
+                rows.append(nav)
             rows.append([btn("✔️ Готово", "back")])
-            edit("📍 <b>Выбери районы</b> — нажимай, чтобы включить ✅ или выключить ▫️\n\n"
-                 "Другого района нет в списке? Напиши: <code>/districts Название</code>", {"inline_keyboard": rows})
+            chosen = ", ".join(dname(self.state, x) for x in u["districts"])
+            edit("📍 <b>Районы Риги</b> — нажимай, чтобы включить ✅ или выключить ▫️\n\n"
+                 f"Сейчас выбраны: <b>{html.escape(chosen)}</b>", {"inline_keyboard": rows})
         else:
             if data.startswith("p:"):
                 lo, hi = data[2:].split(":")
