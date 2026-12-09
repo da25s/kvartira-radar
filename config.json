@@ -3,7 +3,7 @@
   "chat_id": "",
 
   "city": "riga",
-  "districts": ["imanta", "ilguciems", "dzirciems"],
+  "districts": ["imanta", "ilguciems", "dzeguzhkalns"],
 
   "filter": {
     "price_min": 200,
