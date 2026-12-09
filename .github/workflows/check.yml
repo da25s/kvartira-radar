@@ -4,16 +4,32 @@ on:
   schedule:
     - cron: "*/5 * * * *"    # запуск каждые 5 минут, каждый работает ~4.5 мин
   workflow_dispatch:
+    inputs:
+      test:
+        description: "Прислать одно тестовое объявление"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 concurrency:
-  group: sslv
+  group: sslv-${{ github.event.inputs.test == 'true' && 'test' || 'main' }}
   cancel-in-progress: false
 
 jobs:
+  test:
+    if: ${{ github.event.inputs.test == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 bot.py --send-test
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+
   check:
+    if: ${{ github.event.inputs.test != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:

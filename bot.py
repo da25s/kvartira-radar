@@ -540,6 +540,19 @@ def main():
     if not token or not owner:
         sys.exit("Нужны TG_TOKEN и TG_CHAT_ID (переменные окружения или config.json)")
     bot = Bot(cfg, token, owner)
+    if "--send-test" in sys.argv:  # одно тестовое объявление владельцу, состояние не меняем
+        u = bot.state["users"][bot.owner]
+        for d in u["districts"]:
+            ads = [a for a in parse_list(http_get(
+                f"https://www.ss.lv/ru/real-estate/flats/{bot.city}/{d}/hand_over/")) if matches(a, u["filter"])]
+            if ads:
+                bot.state["dnames"].setdefault(d, district_index(bot.city).get(d, d))
+                bot.tg.send(bot.owner, "🧪 Тестовое сообщение — вот так будут выглядеть новые квартиры:")
+                send_ad(bot.tg, bot.owner, ads[0], dname(bot.state, d))
+                print("Тест отправлен:", ads[0]["url"])
+                return
+        bot.tg.send(bot.owner, "🧪 Тест: сейчас на первых страницах нет квартир под твой фильтр.")
+        return
     if "--once" in sys.argv:
         bot.run(0)
     elif "--loop" in sys.argv:
