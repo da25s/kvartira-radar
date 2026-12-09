@@ -1,0 +1,21 @@
+{
+  "token": "",
+  "chat_id": "",
+
+  "city": "riga",
+  "districts": ["imanta", "ilguciems", "dzirciems"],
+
+  "filter": {
+    "price_min": 200,
+    "price_max": 400,
+    "rooms_min": 2,
+    "rooms_max": null,
+    "m2_min": null,
+    "m2_max": null,
+    "only_monthly": true,
+    "exclude_words": []
+  },
+
+  "interval_minutes": 5,
+  "send_existing_on_start": false
+}
