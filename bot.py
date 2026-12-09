@@ -295,9 +295,15 @@ def fetch_photos(ad):
         if folder and not url.startswith(folder):
             continue  # чужие картинки (реклама, похожие объявления)
         big = re.sub(r"\.(?:t|th2|1200)\.jpg$", ".800.jpg", url)
-        if big not in photos:
-            photos.append(big)
-    return photos[:10]
+        photos.append(big)
+    out, ids = [], set()
+    for u in photos:  # одна и та же фотка бывает под двумя адресами — оставляем одну
+        m = re.search(r"(\d+)\.\d+\.jpg$", u)
+        key = m.group(1) if m else u
+        if key not in ids:
+            ids.add(key)
+            out.append(u)
+    return out[:10]
 
 
 def send_ad(tg, chat_id, ad, district, header="🆕 НОВАЯ КВАРТИРА", photos=None):
