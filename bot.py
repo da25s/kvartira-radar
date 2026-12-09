@@ -31,21 +31,34 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 CHECK_EVERY = 120  # секунд между проверками ss.lv
 
-HELP = """🏠 <b>Квартирный Радар</b> — присылаю новые объявления «Сдают» с ss.lv.
+HELP = """🏠 <b>КВАРТИРНЫЙ РАДАР</b>
+Присылаю новые объявления «Сдают» с ss.lv, как только они появляются.
+━━━━━━━━━━━━━━
+⚙️ <b>Мой фильтр</b> — посмотреть и поменять кнопками
+🔎 <b>Показать сейчас</b> — 3 последних подходящих
+⏸ <b>Пауза</b> / ▶️ <b>Включить</b> — уведомления
+👥 <b>Пригласить друга</b> — у него будут свои настройки
+━━━━━━━━━━━━━━
+⌨️ <b>Можно и командами:</b>
+💶 <code>/price 200 400</code> — цена в месяц
+🚪 <code>/rooms 2</code> — комнат от 2
+📐 <code>/area 40</code> — площадь от 40 м²
+📍 <code>/districts Иманта, Дзирциемс</code> — районы"""
 
-<b>Настройки</b>
-/settings — показать мой фильтр
-/price 200 400 — цена в месяц, от и до
-/rooms 2 — комнат от 2 (или <code>/rooms 2 3</code> — от 2 до 3)
-/area 40 — площадь от 40 м² (<code>/area 0</code> — не важно)
-/districts Иманта, Ильгюциемс, Дзирциемс — районы Риги
-/pause и /resume — выключить / включить уведомления
 
-<b>Проверка</b>
-/test — прислать 3 последних подходящих объявления
-/check — проверить ss.lv прямо сейчас
+MAIN_KB = {"keyboard": [["⚙️ Мой фильтр", "🔎 Показать сейчас"],
+                        ["⏸ Пауза", "▶️ Включить"],
+                        ["👥 Пригласить друга", "❓ Помощь"]],
+           "resize_keyboard": True, "is_persistent": True}
+BUTTON_CMDS = {"⚙️ Мой фильтр": "/settings", "🔎 Показать сейчас": "/test", "⏸ Пауза": "/pause",
+               "▶️ Включить": "/resume", "👥 Пригласить друга": "/invite", "❓ Помощь": "/help"}
+POPULAR = ["imanta", "ilguciems", "dzeguzhkalns", "zolitude", "zasulauks", "agenskalns", "centre",
+           "teika", "purvciems", "plyavnieki", "kengarags", "ziepniekkalns", "yugla", "mezhciems",
+           "shampeteris-pleskodale", "dreilini"]
 
-/invite — ссылка, чтобы дать бота другу (у него будут свои настройки)"""
+
+def btn(text, data):
+    return {"text": text, "callback_data": data}
 
 
 # ---------------- утилиты ----------------
@@ -249,32 +262,49 @@ class TG:
         time.sleep(0.5)
 
 
-def send_ad(tg, chat_id, ad, district):
-    text = fmt(ad, district)
+LINE = "━━━━━━━━━━━━━━"
+
+
+def ad_buttons(ad):
+    maps = "https://www.google.com/maps/search/?api=1&query=" + urllib.parse.quote(ad["address"] + ", Rīga")
+    return {"inline_keyboard": [[{"text": "🔗 Открыть объявление", "url": ad["url"]},
+                                 {"text": "🗺 На карте", "url": maps}]]}
+
+
+def send_ad(tg, chat_id, ad, district, header="🆕 НОВАЯ КВАРТИРА"):
+    text = fmt(ad, district, header)
+    kb = ad_buttons(ad)
     if ad.get("img"):
         for photo in dict.fromkeys((ad["img"], ad.get("thumb") or ad["img"])):
             try:
-                tg.call("sendPhoto", chat_id=chat_id, photo=photo, caption=text[:1024], parse_mode="HTML")
+                tg.call("sendPhoto", chat_id=chat_id, photo=photo, caption=text[:1024],
+                        parse_mode="HTML", reply_markup=kb)
                 time.sleep(0.5)
                 return
             except Exception as ex:
                 print("Фото не отправилось:", ex)
-    tg.send(chat_id, text)
+    tg.send(chat_id, text, reply_markup=kb, no_preview=True)
 
 
-def fmt(ad, district):
+def fmt(ad, district, header="🆕 НОВАЯ КВАРТИРА"):
     e = html.escape
-    parts = [f"<b>{e(ad['price_txt'])}</b>"]
+    lines = [f"<b>{header}</b>", f"📍 <b>{e(district)}</b>", LINE,
+             f"💶 <b>{e(ad['price_txt'])}</b>"]
+    info = []
     if ad["rooms"]:
-        parts.append(f"{int(ad['rooms'])} комн.")
+        r = int(ad["rooms"])
+        info.append(f"🚪 {r} " + ("комната" if r == 1 else "комнаты" if r < 5 else "комнат"))
     if ad["m2"]:
-        parts.append(f"{ad['m2']:g} м²")
+        info.append(f"📐 {ad['m2']:g} м²")
+    if info:
+        lines.append("   ".join(info))
     if ad["floor"]:
-        parts.append(f"эт. {e(ad['floor'])}")
-    lines = ["🏠 " + " · ".join(parts), f"📍 {e(ad['address'])} ({e(district)})"]
+        lines.append(f"🏢 Этаж {e(ad['floor'])}")
+    if ad["address"]:
+        lines.append(f"🏠 {e(ad['address'])}")
     if ad["title"]:
-        lines.append(e(ad["title"][:200]))
-    lines.append(ad["url"])
+        t = ad["title"] if len(ad["title"]) <= 160 else ad["title"][:157].rsplit(" ", 1)[0] + "…"
+        lines += [LINE, f"<i>{e(t)}</i>"]
     return "\n".join(lines)
 
 
@@ -303,8 +333,9 @@ class Bot:
             "name": name, "paused": False, "filter": f,
             "districts": list(self.cfg.get("districts", ["imanta"]))}
         if announce:
-            self.tg.send(chat_id, "👋 Готово! Ты подписан на Квартирный Радар.\n\n" + self.settings_text(chat_id)
-                         + "\n\nВсе команды: /help")
+            self.tg.send(chat_id, "👋 <b>Готово! Ты подписан на Квартирный Радар.</b>\n\n" + HELP,
+                         reply_markup=MAIN_KB)
+            self.tg.send(chat_id, self.settings_text(chat_id), reply_markup=self.settings_kb(chat_id))
 
     # ----- проверка ss.lv -----
     def check(self, test_chat=None):
@@ -337,7 +368,7 @@ class Bot:
                                     f"{len(hits)}." + (" Вот 3 последних для примера (они могут быть и не сегодняшние — "
                                     "это просто проверка фильтра; сами уведомления приходят только о новых):" if hits else ""))
             for d, a in hits:
-                send_ad(self.tg, test_chat, a, dname(self.state, d))
+                send_ad(self.tg, test_chat, a, dname(self.state, d), header="🔎 ПРИМЕР ПОД ТВОЙ ФИЛЬТР")
             return
 
         new = [(d, a) for d, a in found if a["id"] not in seen]
@@ -358,6 +389,9 @@ class Bot:
     def settings_text(self, cid):
         u = self.state["users"][cid]
         f = u["filter"]
+        if any(d not in self.state["dnames"] for d in u["districts"]):
+            for sl, n in district_index(self.city).items():
+                self.state["dnames"].setdefault(sl, n)
 
         def rng(lo, hi, unit=""):
             if lo is None and hi is None:
@@ -368,18 +402,105 @@ class Bot:
                 return f"до {hi:g}{unit}"
             return f"{lo:g}–{hi:g}{unit}" if lo != hi else f"{lo:g}{unit}"
         ds = ", ".join(dname(self.state, d) for d in u["districts"]) or "—"
-        return ("⚙️ <b>Твой фильтр</b>\n"
-                f"📍 Районы: {html.escape(ds)}\n"
-                f"💶 Цена: {rng(f.get('price_min'), f.get('price_max'), ' €')}/мес.\n"
-                f"🚪 Комнат: {rng(f.get('rooms_min'), f.get('rooms_max'))}\n"
-                f"📐 Площадь: {rng(f.get('m2_min'), f.get('m2_max'), ' м²')}\n"
-                f"🔔 Уведомления: {'⏸ на паузе' if u['paused'] else '✅ включены'}")
+        return ("⚙️ <b>ТВОЙ ФИЛЬТР</b>\n" + LINE + "\n"
+                f"📍 <b>Районы:</b> {html.escape(ds)}\n"
+                f"💶 <b>Цена:</b> {rng(f.get('price_min'), f.get('price_max'), ' €')} в месяц\n"
+                f"🚪 <b>Комнат:</b> {rng(f.get('rooms_min'), f.get('rooms_max'))}\n"
+                f"📐 <b>Площадь:</b> {rng(f.get('m2_min'), f.get('m2_max'), ' м²')}\n"
+                + LINE + "\n"
+                f"🔔 Уведомления: {'⏸ <b>на паузе</b>' if u['paused'] else '✅ <b>включены</b>'}\n\n"
+                "👇 Нажми, что хочешь поменять")
+
+    def settings_kb(self, cid):
+        paused = self.state["users"][cid]["paused"]
+        return {"inline_keyboard": [
+            [btn("💶 Цена", "m:price"), btn("🚪 Комнаты", "m:rooms")],
+            [btn("📐 Площадь", "m:area"), btn("📍 Районы", "m:dist")],
+            [btn("▶️ Включить уведомления", "resume") if paused else btn("⏸ Пауза", "pause")]]}
+
+    def handle_callback(self, cq):
+        cid = str(cq["message"]["chat"]["id"])
+        mid = cq["message"]["message_id"]
+        data = cq.get("data", "")
+        users = self.state["users"]
+        try:
+            self.tg.call("answerCallbackQuery", callback_query_id=cq["id"],
+                         text="" if data.startswith("m:") else "✅ Сохранено")
+        except Exception:
+            pass
+        if cid not in users:
+            return
+        u, f = users[cid], users[cid]["filter"]
+
+        def edit(text, kb):
+            try:
+                self.tg.call("editMessageText", chat_id=cid, message_id=mid, text=text,
+                             parse_mode="HTML", reply_markup=kb)
+            except Exception as ex:
+                if "not modified" not in str(ex):
+                    self.tg.send(cid, text, reply_markup=kb)
+
+        back = [btn("⬅️ Назад", "back")]
+        if data == "m:price":
+            edit("💶 <b>Сколько готов платить в месяц?</b>\n\nСвоя сумма: <code>/price 250 450</code>", {
+                "inline_keyboard": [[btn("до 300 €", "p::300"), btn("до 400 €", "p::400"), btn("до 500 €", "p::500")],
+                                    [btn("200–400 €", "p:200:400"), btn("300–500 €", "p:300:500"),
+                                     btn("400–600 €", "p:400:600")],
+                                    [btn("Любая цена", "p::")], back]})
+        elif data == "m:rooms":
+            edit("🚪 <b>Сколько комнат?</b>", {
+                "inline_keyboard": [[btn("1+", "r:1:"), btn("2+", "r:2:"), btn("3+", "r:3:")],
+                                    [btn("Только 1", "r:1:1"), btn("Только 2", "r:2:2"), btn("Только 3", "r:3:3")],
+                                    [btn("Любое число", "r::")], back]})
+        elif data == "m:area":
+            edit("📐 <b>Площадь от скольки м²?</b>", {
+                "inline_keyboard": [[btn("30+", "a:30"), btn("40+", "a:40"), btn("50+", "a:50"), btn("60+", "a:60")],
+                                    [btn("Не важно", "a:0")], back]})
+        elif data == "m:dist" or data.startswith("d:"):
+            if data.startswith("d:"):
+                slug = data[2:]
+                if slug in u["districts"]:
+                    if len(u["districts"]) > 1:
+                        u["districts"].remove(slug)
+                else:
+                    u["districts"].append(slug)
+            idx = district_index(self.city)
+            for sl, n in idx.items():
+                self.state["dnames"].setdefault(sl, n)
+            slugs = [x for x in POPULAR if x in idx or x in u["districts"]]
+            slugs += [x for x in u["districts"] if x not in slugs]
+            rows, row = [], []
+            for sl in slugs:
+                row.append(btn(("✅ " if sl in u["districts"] else "▫️ ") + dname(self.state, sl), "d:" + sl))
+                if len(row) == 2:
+                    rows.append(row)
+                    row = []
+            if row:
+                rows.append(row)
+            rows.append([btn("✔️ Готово", "back")])
+            edit("📍 <b>Выбери районы</b> — нажимай, чтобы включить ✅ или выключить ▫️\n\n"
+                 "Другого района нет в списке? Напиши: <code>/districts Название</code>", {"inline_keyboard": rows})
+        else:
+            if data.startswith("p:"):
+                lo, hi = data[2:].split(":")
+                f["price_min"], f["price_max"] = (float(lo) if lo else None), (float(hi) if hi else None)
+            elif data.startswith("r:"):
+                lo, hi = data[2:].split(":")
+                f["rooms_min"], f["rooms_max"] = (float(lo) if lo else None), (float(hi) if hi else None)
+            elif data.startswith("a:"):
+                f["m2_min"], f["m2_max"] = (float(data[2:]) or None), None
+            elif data == "pause":
+                u["paused"] = True
+            elif data == "resume":
+                u["paused"] = False
+            edit(self.settings_text(cid), self.settings_kb(cid))
 
     def handle(self, msg):
         cid = str(msg["chat"]["id"])
         text = (msg.get("text") or "").strip()
         if not text:
             return
+        text = BUTTON_CMDS.get(text, text)
         cmd, _, arg = text.partition(" ")
         cmd = cmd.split("@")[0].lower()
         arg = arg.strip()
@@ -387,7 +508,7 @@ class Bot:
 
         if cmd == "/start":
             if cid in users:
-                self.tg.send(cid, HELP)
+                self.tg.send(cid, HELP, reply_markup=MAIN_KB)
             elif arg == self.invite_code:
                 name = msg["chat"].get("first_name") or msg["chat"].get("username") or cid
                 self.add_user(cid, name)
@@ -403,28 +524,28 @@ class Bot:
         nums = [float(x) for x in re.findall(r"\d+(?:[.,]\d+)?", arg.replace(",", "."))]
 
         if cmd in ("/help", "/menu"):
-            self.tg.send(cid, HELP)
+            self.tg.send(cid, HELP, reply_markup=MAIN_KB)
         elif cmd == "/settings":
-            self.tg.send(cid, self.settings_text(cid))
+            self.tg.send(cid, self.settings_text(cid), reply_markup=self.settings_kb(cid))
         elif cmd == "/price":
             if not nums:
                 return self.tg.send(cid, "Напиши так: <code>/price 200 400</code>")
             f["price_min"], f["price_max"] = (nums[0], nums[1]) if len(nums) > 1 else (None, nums[0])
             if f["price_min"] is not None and f["price_min"] > f["price_max"]:
                 f["price_min"], f["price_max"] = f["price_max"], f["price_min"]
-            self.tg.send(cid, "✅ Сохранил.\n\n" + self.settings_text(cid))
+            self.tg.send(cid, "✅ Сохранил.\n\n" + self.settings_text(cid), reply_markup=self.settings_kb(cid))
         elif cmd == "/rooms":
             if not nums:
                 return self.tg.send(cid, "Напиши так: <code>/rooms 2</code> (от 2) или <code>/rooms 2 3</code>")
             f["rooms_min"] = nums[0] or None
             f["rooms_max"] = nums[1] if len(nums) > 1 else None
-            self.tg.send(cid, "✅ Сохранил.\n\n" + self.settings_text(cid))
+            self.tg.send(cid, "✅ Сохранил.\n\n" + self.settings_text(cid), reply_markup=self.settings_kb(cid))
         elif cmd == "/area":
             if not nums:
                 return self.tg.send(cid, "Напиши так: <code>/area 40</code> или <code>/area 0</code> — не важно")
             f["m2_min"] = nums[0] or None
             f["m2_max"] = nums[1] if len(nums) > 1 else None
-            self.tg.send(cid, "✅ Сохранил.\n\n" + self.settings_text(cid))
+            self.tg.send(cid, "✅ Сохранил.\n\n" + self.settings_text(cid), reply_markup=self.settings_kb(cid))
         elif cmd == "/districts":
             idx = district_index(self.city)
             if not arg:
@@ -440,13 +561,14 @@ class Bot:
                 self.state["dnames"][s] = idx.get(s, s)
             u["districts"] = slugs
             extra = ("\n⚠️ Не нашёл: " + html.escape(", ".join(bad))) if bad else ""
-            self.tg.send(cid, "✅ Сохранил." + extra + "\n\n" + self.settings_text(cid))
+            self.tg.send(cid, "✅ Сохранил." + extra + "\n\n" + self.settings_text(cid),
+                         reply_markup=self.settings_kb(cid))
         elif cmd == "/pause":
             u["paused"] = True
-            self.tg.send(cid, "⏸ Уведомления на паузе. Включить: /resume")
+            self.tg.send(cid, "⏸ <b>Уведомления на паузе.</b>\nВключить — кнопка «▶️ Включить» внизу.")
         elif cmd == "/resume":
             u["paused"] = False
-            self.tg.send(cid, "✅ Уведомления снова включены.")
+            self.tg.send(cid, "✅ <b>Уведомления включены.</b> Пришлю, как появится новое.")
         elif cmd == "/test":
             self.tg.send(cid, "🔎 Смотрю ss.lv…")
             self.check(test_chat=cid)
@@ -487,7 +609,7 @@ class Bot:
 
     def get_updates(self, wait):
         params = urllib.parse.urlencode({"offset": self.state["offset"], "timeout": wait,
-                                         "allowed_updates": json.dumps(["message"])})
+                                         "allowed_updates": json.dumps(["message", "callback_query"])})
         url = f"https://api.telegram.org/bot{self.token}/getUpdates?{params}"
         try:
             with urllib.request.urlopen(url, timeout=wait + 15) as r:
@@ -500,11 +622,13 @@ class Bot:
     def process_updates(self, wait):
         for upd in self.get_updates(wait):
             self.state["offset"] = upd["update_id"] + 1
-            if "message" in upd:
-                try:
+            try:
+                if "message" in upd:
                     self.handle(upd["message"])
-                except Exception as ex:
-                    print("Ошибка команды:", ex)
+                elif "callback_query" in upd:
+                    self.handle_callback(upd["callback_query"])
+            except Exception as ex:
+                print("Ошибка команды:", ex)
 
     def run(self, seconds=None):
         self.setup_menu()
@@ -548,7 +672,9 @@ def main():
             if ads:
                 bot.state["dnames"].setdefault(d, district_index(bot.city).get(d, d))
                 bot.tg.send(bot.owner, "🧪 Тестовое сообщение — вот так будут выглядеть новые квартиры:")
-                send_ad(bot.tg, bot.owner, ads[0], dname(bot.state, d))
+                send_ad(bot.tg, bot.owner, ads[0], dname(bot.state, d), header="🧪 ТЕСТОВОЕ ОБЪЯВЛЕНИЕ")
+                bot.tg.send(bot.owner, "👇 Внизу появилось меню с кнопками. «⚙️ Мой фильтр» — поменять настройки нажатиями.",
+                            reply_markup=MAIN_KB)
                 print("Тест отправлен:", ads[0]["url"])
                 return
         bot.tg.send(bot.owner, "🧪 Тест: сейчас на первых страницах нет квартир под твой фильтр.")
