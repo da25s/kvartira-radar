@@ -195,7 +195,7 @@ def resolve_districts(cfg):
         if hit:
             out.append((hit, found[hit]))
         else:
-            print(f"Район '{d}' не найден на ss.lv. Есть: {', '.join(found)}")
+            print(f"Район '{d}' не найден на ss.lv. Есть: " + "; ".join(f"{k}={v}" for k, v in found.items()))
     return out
 
 
