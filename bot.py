@@ -138,6 +138,7 @@ def parse_list(page):
         if not link or len(cells) < 3:
             continue
         title = re.search(r'class="am"[^>]*>(.*?)</a>', row, re.S)
+        img = re.search(r'<img[^>]+?(?:data-src|src)="(https?://i\.ss\.[a-z]+/gallery/[^"]+)"', row)
         price_txt = cells[-1]
         ri = next((i for i, c in enumerate(cells[:-1])
                    if re.fullmatch(r"\d{1,2}|Citi|Другое|Cits", c)), None)
@@ -146,6 +147,8 @@ def parse_list(page):
         ads.append({
             "id": ad_id,
             "url": "https://www.ss.lv" + link.group(1),
+            "img": re.sub(r"\.th\d\.", ".800.", img.group(1)) if img else "",
+            "thumb": img.group(1) if img else "",
             "title": clean(title.group(1)) if title else "",
             "address": ", ".join(cells[:ri]),
             "rooms": num(cells[ri]),
@@ -246,6 +249,19 @@ class TG:
         time.sleep(0.5)
 
 
+def send_ad(tg, chat_id, ad, district):
+    text = fmt(ad, district)
+    if ad.get("img"):
+        for photo in dict.fromkeys((ad["img"], ad.get("thumb") or ad["img"])):
+            try:
+                tg.call("sendPhoto", chat_id=chat_id, photo=photo, caption=text[:1024], parse_mode="HTML")
+                time.sleep(0.5)
+                return
+            except Exception as ex:
+                print("Фото не отправилось:", ex)
+    tg.send(chat_id, text)
+
+
 def fmt(ad, district):
     e = html.escape
     parts = [f"<b>{e(ad['price_txt'])}</b>"]
@@ -308,7 +324,7 @@ class Bot:
             except Exception as ex:
                 print(f"Не смог открыть район {d}: {ex}")
                 continue
-            print(f"{d}: {len(ads)} объявлений на странице")
+            print(f"{d}: {len(ads)} объявлений на странице" + (f", фото: {ads[0]['img']}" if ads else ""))
             found += [(d, a) for a in ads]
             if d not in known:  # новый район: текущие объявления считаем старыми
                 seen |= {a["id"] for a in ads}
@@ -318,9 +334,10 @@ class Bot:
             u = users[test_chat]
             hits = [(d, a) for d, a in found if d in u["districts"] and matches(a, u["filter"])][:3]
             self.tg.send(test_chat, f"🔎 Из {len(found)} последних объявлений в твоих районах подходит "
-                                    f"{len(hits)}." + (" Вот самые свежие:" if hits else ""))
+                                    f"{len(hits)}." + (" Вот 3 последних для примера (они могут быть и не сегодняшние — "
+                                    "это просто проверка фильтра; сами уведомления приходят только о новых):" if hits else ""))
             for d, a in hits:
-                self.tg.send(test_chat, fmt(a, dname(self.state, d)))
+                send_ad(self.tg, test_chat, a, dname(self.state, d))
             return
 
         new = [(d, a) for d, a in found if a["id"] not in seen]
@@ -328,7 +345,7 @@ class Bot:
         for d, a in reversed(new):
             for cid, u in users.items():
                 if not u["paused"] and d in u["districts"] and matches(a, u["filter"]):
-                    self.tg.send(cid, fmt(a, dname(self.state, d)))
+                    send_ad(self.tg, cid, a, dname(self.state, d))
                     sent += 1
         old = set(self.state["seen"])
         seen |= {a["id"] for _, a in new}
