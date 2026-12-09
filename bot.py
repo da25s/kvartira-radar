@@ -265,8 +265,19 @@ class TG:
 LINE = "━━━━━━━━━━━━━━"
 
 
+def map_query(address):
+    """'Kurzemes pr. 94' -> 'Kurzemes prospekts 94, Rīga, Latvia'; 'Anniņmuižas 38' -> '... iela 38 ...'"""
+    a = address.split(",")[-1].strip() or address
+    a = re.sub(r"\bpr\.?(?=\s|$)", "prospekts", a)
+    a = re.sub(r"\bbulv\.?(?=\s|$)", "bulvāris", a)
+    a = re.sub(r"\bgatve\b|\bg\.(?=\s)", "gatve", a)
+    if not re.search(r"iela|prospekts|bulvāris|gatve|dambis|šoseja|laukums|krastmala|ceļš|aleja", a, re.I):
+        a = re.sub(r"\s+(\d)", r" iela \1", a, count=1) if re.search(r"\d", a) else a + " iela"
+    return a + ", Rīga, Latvia"
+
+
 def ad_buttons(ad):
-    maps = "https://www.google.com/maps/search/?api=1&query=" + urllib.parse.quote(ad["address"] + ", Rīga")
+    maps = "https://www.google.com/maps/search/?api=1&query=" + urllib.parse.quote(map_query(ad["address"]))
     return {"inline_keyboard": [[{"text": "🔗 Открыть объявление", "url": ad["url"]},
                                  {"text": "🗺 На карте", "url": maps}]]}
 

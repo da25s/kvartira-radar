@@ -2,7 +2,7 @@ name: ss.lv check
 
 on:
   schedule:
-    - cron: "*/5 * * * *"    # запуск каждые 5 минут, каждый работает ~4.5 мин
+    - cron: "*/10 * * * *"   # запасной запуск, если цепочка прервётся
   workflow_dispatch:
     inputs:
       test:
@@ -12,6 +12,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: sslv-${{ github.event.inputs.test == 'true' && 'test' || 'main' }}
@@ -31,11 +32,11 @@ jobs:
   check:
     if: ${{ github.event.inputs.test != 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - name: Квартирный Радар (проверки + ответы на команды)
-        run: python3 bot.py --loop 270
+      - name: Квартирный Радар (проверки + ответы на кнопки)
+        run: python3 bot.py --loop 1140
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
@@ -49,3 +50,11 @@ jobs:
           git commit -m "update state"
           git pull --rebase -X theirs -q || true
           git push
+      - name: Запустить следующий сеанс
+        if: always()
+        run: |
+          curl -s -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/check.yml/dispatches" \
+            -d '{"ref":"main"}'
+        env:
+          GH_TOKEN: ${{ github.token }}
