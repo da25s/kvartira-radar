@@ -282,18 +282,47 @@ def ad_buttons(ad):
                                  {"text": "🗺 На карте", "url": maps}]]}
 
 
-def send_ad(tg, chat_id, ad, district, header="🆕 НОВАЯ КВАРТИРА"):
+def fetch_photos(ad):
+    """Все фото объявления (до 10) со страницы объявления, в размере 800px."""
+    photos = [ad["img"]] if ad.get("img") else []
+    try:
+        page = http_get(ad["url"])
+    except Exception as ex:
+        print("Не смог открыть объявление для фото:", ex)
+        return photos
+    folder = ad["thumb"].rsplit("/", 1)[0] + "/" if ad.get("thumb") else None
+    for url in re.findall(r'https?://i\.ss\.[a-z]+/gallery/[^"\'\s)]+?\.(?:t|th2|800|1200)\.jpg', page):
+        if folder and not url.startswith(folder):
+            continue  # чужие картинки (реклама, похожие объявления)
+        big = re.sub(r"\.(?:t|th2|1200)\.jpg$", ".800.jpg", url)
+        if big not in photos:
+            photos.append(big)
+    return photos[:10]
+
+
+def send_ad(tg, chat_id, ad, district, header="🆕 НОВАЯ КВАРТИРА", photos=None):
     text = fmt(ad, district, header)
     kb = ad_buttons(ad)
-    if ad.get("img"):
-        for photo in dict.fromkeys((ad["img"], ad.get("thumb") or ad["img"])):
-            try:
-                tg.call("sendPhoto", chat_id=chat_id, photo=photo, caption=text[:1024],
-                        parse_mode="HTML", reply_markup=kb)
-                time.sleep(0.5)
-                return
-            except Exception as ex:
-                print("Фото не отправилось:", ex)
+    photos = fetch_photos(ad) if photos is None else photos
+    if len(photos) > 1:
+        media = [{"type": "photo", "media": u} for u in photos]
+        media[0].update(caption=text[:1024], parse_mode="HTML")
+        try:
+            tg.call("sendMediaGroup", chat_id=chat_id, media=media, timeout=60)
+            time.sleep(1)
+            tg.send(chat_id, f"👆 <b>{html.escape(ad['price_txt'])}</b> · {html.escape(district)} · "
+                             f"{len(photos)} фото — листай свайпом", reply_markup=kb, no_preview=True)
+            return
+        except Exception as ex:
+            print("Альбом не отправился:", ex)
+    for photo in dict.fromkeys(([photos[0]] if photos else []) + ([ad["thumb"]] if ad.get("thumb") else [])):
+        try:
+            tg.call("sendPhoto", chat_id=chat_id, photo=photo, caption=text[:1024],
+                    parse_mode="HTML", reply_markup=kb)
+            time.sleep(0.5)
+            return
+        except Exception as ex:
+            print("Фото не отправилось:", ex)
     tg.send(chat_id, text, reply_markup=kb, no_preview=True)
 
 
@@ -387,7 +416,9 @@ class Bot:
         for d, a in reversed(new):
             for cid, u in users.items():
                 if not u["paused"] and d in u["districts"] and matches(a, u["filter"]):
-                    send_ad(self.tg, cid, a, dname(self.state, d))
+                    if "photos" not in a:
+                        a["photos"] = fetch_photos(a)
+                    send_ad(self.tg, cid, a, dname(self.state, d), photos=a["photos"])
                     sent += 1
         old = set(self.state["seen"])
         seen |= {a["id"] for _, a in new}
@@ -702,7 +733,7 @@ def main():
                 f"https://www.ss.lv/ru/real-estate/flats/{bot.city}/{d}/hand_over/")) if matches(a, u["filter"])]
             if ads:
                 bot.state["dnames"].setdefault(d, district_index(bot.city).get(d, d))
-                bot.tg.send(bot.owner, "🧪 Тестовое сообщение — вот так будут выглядеть новые квартиры:")
+                print("Фото в объявлении:", len(fetch_photos(ads[0])), fetch_photos(ads[0])[:3])
                 send_ad(bot.tg, bot.owner, ads[0], dname(bot.state, d), header="🧪 ТЕСТОВОЕ ОБЪЯВЛЕНИЕ")
                 bot.tg.send(bot.owner, "👇 Внизу появилось меню с кнопками. «⚙️ Мой фильтр» — поменять настройки нажатиями.",
                             reply_markup=MAIN_KB)
