@@ -114,6 +114,12 @@ def _stream(key, nonce, n):
 
 
 def save_state(state, token):
+    if ALBUMS:  # фото для кнопки «Все фото» храним для последних 300 объявлений
+        al = state.setdefault("albums", {})
+        al.update(ALBUMS)
+        ALBUMS.clear()
+        for k in list(al)[:-300]:
+            al.pop(k)
     key = hashlib.sha256(("state:" + token).encode()).digest()
     raw = json.dumps(state, ensure_ascii=False).encode()
     nonce = os.urandom(16)
@@ -276,10 +282,13 @@ def map_query(address):
     return a + ", Rīga, Latvia"
 
 
-def ad_buttons(ad):
+def ad_buttons(ad, n_photos=0):
     maps = "https://www.google.com/maps/search/?api=1&query=" + urllib.parse.quote(map_query(ad["address"]))
-    return {"inline_keyboard": [[{"text": "🔗 Открыть объявление", "url": ad["url"]},
-                                 {"text": "🗺 На карте", "url": maps}]]}
+    rows = [[{"text": "🔗 Открыть объявление", "url": ad["url"]},
+             {"text": "🗺 На карте", "url": maps}]]
+    if n_photos > 1:
+        rows.append([{"text": f"📸 Все фото ({n_photos})", "callback_data": "ph:" + ad["id"]}])
+    return {"inline_keyboard": rows}
 
 
 def fetch_photos(ad):
@@ -306,21 +315,16 @@ def fetch_photos(ad):
     return out[:10]
 
 
+ALBUMS = {}  # id объявления -> список фото (для кнопки «Все фото»)
+
+
 def send_ad(tg, chat_id, ad, district, header="🆕 НОВАЯ КВАРТИРА", photos=None):
+    """Одна квартира = одно сообщение: обложка + описание + кнопки."""
     text = fmt(ad, district, header)
-    kb = ad_buttons(ad)
     photos = fetch_photos(ad) if photos is None else photos
     if len(photos) > 1:
-        media = [{"type": "photo", "media": u} for u in photos]
-        media[0].update(caption=text[:1024], parse_mode="HTML")
-        try:
-            tg.call("sendMediaGroup", chat_id=chat_id, media=media, timeout=60)
-            time.sleep(1)
-            tg.send(chat_id, f"👆 <b>{html.escape(ad['price_txt'])}</b> · {html.escape(district)} · "
-                             f"{len(photos)} фото — листай свайпом", reply_markup=kb, no_preview=True)
-            return
-        except Exception as ex:
-            print("Альбом не отправился:", ex)
+        ALBUMS[ad["id"]] = photos
+    kb = ad_buttons(ad, len(photos))
     for photo in dict.fromkeys(([photos[0]] if photos else []) + ([ad["thumb"]] if ad.get("thumb") else [])):
         try:
             tg.call("sendPhoto", chat_id=chat_id, photo=photo, caption=text[:1024],
@@ -473,10 +477,21 @@ class Bot:
         users = self.state["users"]
         try:
             self.tg.call("answerCallbackQuery", callback_query_id=cq["id"],
-                         text="" if data.startswith("m:") else "✅ Сохранено")
+                         text="" if data.startswith("m:") else "📸 Загружаю фото…" if data.startswith("ph:") else "✅ Сохранено")
         except Exception:
             pass
         if cid not in users:
+            return
+        if data.startswith("ph:"):
+            photos = self.state.setdefault("albums", {}).get(data[3:]) or ALBUMS.get(data[3:])
+            if not photos:
+                return self.tg.send(cid, "Фото этого объявления уже недоступны — открой его на ss.lv 🔗")
+            try:
+                self.tg.call("sendMediaGroup", chat_id=cid, media=[{"type": "photo", "media": x} for x in photos],
+                             reply_to_message_id=mid, timeout=60)
+            except Exception as ex:
+                print("Альбом не отправился:", ex)
+                self.tg.send(cid, "Не получилось загрузить фото — открой объявление на ss.lv 🔗")
             return
         u, f = users[cid], users[cid]["filter"]
 
